@@ -1,0 +1,379 @@
+name: Build GSNE FX1B Z04C MN10200 timing reference Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    env:
+      MAME_REV: 61c794064422682db7a1f8b3d58c21563333a9c8
+      ARTIFACT: gsne-fx1b-z04c-timing-reference-linux-x86_64
+
+    steps:
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential gcc-12 g++-12 \
+            git python3 pkg-config \
+            libsdl2-dev libsdl2-ttf-dev \
+            libfontconfig1-dev libasound2-dev \
+            libpulse-dev libx11-dev \
+            libxi-dev libxinerama-dev \
+            libgl1-mesa-dev libexpat1-dev \
+            zlib1g-dev zip unzip
+
+      - name: Checkout MAME
+        run: |
+          set -euo pipefail
+          mkdir mame
+          cd mame
+          git init
+          git remote add origin https://github.com/mamedev/mame.git
+          git fetch --depth=1 origin "$MAME_REV"
+          git checkout --detach FETCH_HEAD
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$MAME_REV"
+          test -f src/mame/sony/zn.cpp
+          test -f src/mame/sony/taitogn.cpp
+          test -f src/devices/sound/zsg2.cpp
+
+      - name: Add ZSG-2 analysis hooks
+        working-directory: mame
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("src/devices/sound/zsg2.cpp")
+          text = p.read_text()
+          if 'ZSG2_TRACE' in text or 'ZSG2_PCM4' in text:
+              raise RuntimeError('ZSG2 hooks already present')
+
+          text = '#include <cstdio>\n#include <cstdlib>\n' + text
+
+          pattern = r'(void zsg2_device::write\s*\([^)]*\)\s*\{)'
+          # Match the existing MAME tab indentation and use explicit braces.
+          hook = '\n'.join([
+              '\tstatic std::FILE *trace_file = []() -> std::FILE * {',
+              '\t\tconst char *path = std::getenv("ZSG2_TRACE");',
+              '\t\treturn path ? std::fopen(path, "wb") : nullptr;',
+              '\t}();',
+              '',
+              '\tif (trace_file)',
+              '\t{',
+              '\t\tstd::fprintf(trace_file,',
+              '\t\t\t"%.17g,%s,%u,%u,%u\\n",',
+              '\t\t\tmachine().time().as_double(), tag(),',
+              '\t\t\tunsigned(offset), unsigned(data), unsigned(mem_mask));',
+              '\t}',
+          ])
+          if len(re.findall(pattern, text)) != 1:
+              raise RuntimeError('ZSG2 register hook anchor missing or ambiguous')
+          text = re.sub(pattern, lambda m: m.group(1) + '\n' + hook + '\n', text)
+
+          # Capture the indentation rather than leaving a whitespace-only line.
+          pattern = (
+              r'^([ \t]*)for\s*\(int output = 0;'
+              r'\s*output < 4;\s*output\+\+\)\s*'
+              r'stream\.put_int_clamp'
+              r'\(output, i, mix\[output\], 32768\);'
+          )
+          lines = [
+              'static std::FILE *pcm_file = []() -> std::FILE * {',
+              '\tconst char *path = std::getenv("ZSG2_PCM4");',
+              '\treturn path ? std::fopen(path, "wb") : nullptr;',
+              '}();',
+              '',
+              'if (pcm_file)',
+              '{',
+              '\tstd::fwrite(mix, sizeof(mix[0]), 4, pcm_file);',
+              '}',
+              '',
+          ]
+          def insert_pcm(m):
+              indent = m.group(1)
+              return '\n'.join(indent + line if line else '' for line in lines) + '\n' + m.group(0)
+
+          if len(re.findall(pattern, text, flags=re.M)) != 1:
+              raise RuntimeError('ZSG2 PCM hook anchor missing or ambiguous')
+          text = re.sub(pattern, insert_pcm, text, flags=re.M)
+          text = '\n'.join(line.rstrip() for line in text.splitlines()) + '\n'
+          p.write_text(text)
+          print('ZSG2 register hook: OK (explicit braces)')
+          print('ZSG2 four-channel PCM hook: OK (explicit braces)')
+          print('ZSG2 trailing whitespace cleanup: OK')
+          PY
+
+          git diff --check
+          git diff --stat
+
+      - name: Add TMS57002 serial and coefficient apply hooks
+        working-directory: mame
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          """Patch the pinned MAME DSP to expose actual serial sample words and coefficient applications.
+          Single-device, little-endian Linux diagnostic build; not a product engine.
+          """
+          from pathlib import Path
+          import subprocess
+          p=Path('src/devices/cpu/tms57002/tms57002.cpp')
+          expected='3485ba25695c442fbedb5dc98c54e3c55368e0e5'
+          assert subprocess.check_output(['git','hash-object',str(p)],text=True).strip()==expected, 'DSP source blob mismatch'
+          s=p.read_text()
+          assert 'GSNE_DSP_SERIAL' not in s
+          anchor='void tms57002_device::sound_stream_update(sound_stream &stream)\n{'
+          assert s.count(anchor)==1
+          # Place declarations after includes and outside device methods, before the first constructor.
+          # get_cmem occurs before sound_stream_update; shared counter must be visible to both.
+          marker='u32 tms57002_device::get_cmem(u8 addr)\n{'
+          assert s.count(marker)==1
+          s=s.replace(marker,'''namespace {
+          std::uint64_t gsne_dsp_frame_count = 0;
+          }
+
+          '''+marker,1)
+          a='\t\tcmem[addr] = update[update_counter_tail];'
+          assert s.count(a)==1
+          s=s.replace(a,'''\t\tstatic std::FILE *gsne_apply = []() -> std::FILE * {
+          \t\t\tconst char *path = std::getenv("GSNE_DSP_APPLY");
+          \t\t\treturn path ? std::fopen(path, "wb") : nullptr;
+          \t\t}();
+          \t\tif (gsne_apply)
+          \t\t{
+          \t\t\tstd::fprintf(gsne_apply, "%.17g,%s,%llu,%u,%u,%u,%u,%u,%08x\\n",
+          \t\t\t\tmachine().time().as_double(), tag(),
+          \t\t\t\tstatic_cast<unsigned long long>(gsne_dsp_frame_count),
+          \t\t\t\tunsigned(pc), unsigned(addr), unsigned(sa), unsigned(update_counter_head),
+          \t\t\t\tunsigned(update_counter_tail), unsigned(update[update_counter_tail]));
+          \t\t}
+          '''+a,1)
+          a='\tsi[3] = s32(stream.get(3, 0) * in_scale) & 0xffffff;'
+          assert s.count(a)==1
+          s=s.replace(a,a+'''
+
+          \tstatic std::FILE *gsne_serial = []() -> std::FILE * {
+          \t\tconst char *path = std::getenv("GSNE_DSP_SERIAL");
+          \t\treturn path ? std::fopen(path, "wb") : nullptr;
+          \t}();
+          \tif (gsne_serial)
+          \t{
+          \t\tconst std::uint32_t words[12] = {
+          \t\t\tstd::uint32_t(gsne_dsp_frame_count), std::uint32_t(gsne_dsp_frame_count >> 32),
+          \t\t\tsi[0] & 0xffffffU, si[1] & 0xffffffU, si[2] & 0xffffffU, si[3] & 0xffffffU,
+          \t\t\tso[0] & 0xffffffU, so[1] & 0xffffffU, so[2] & 0xffffffU, so[3] & 0xffffffU,
+          \t\t\tst0, st1
+          \t\t};
+          \t\tstd::fwrite(words, sizeof(words[0]), 12, gsne_serial);
+          \t}
+          \t++gsne_dsp_frame_count;
+          ''',1)
+          s='#include <cstdio>\n#include <cstdlib>\n#include <cstdint>\n'+s
+          p.write_text(s)
+          print('Pinned TMS57002 serial and coefficient apply hooks installed')
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Add MN10200 timing reference hooks
+        working-directory: mame
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          """Diagnostic-only patch for pinned MAME; no timing or arithmetic edits."""
+          from pathlib import Path
+          import hashlib, sys
+          root=Path(sys.argv[1] if len(sys.argv)>1 else '.')/'src/devices/cpu/mn10200'
+          p=root/'mn10200.cpp'; h=root/'mn10200.h'
+          def blob(p):
+              b=p.read_bytes(); return hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()
+          assert blob(p)=='2e825978bf8c48de253c676386788a6080f2e9a6', 'cpp source mismatch'
+          assert blob(h)=='750b0fcae04f897dc199ac0386673b92440d4ac4', 'header source mismatch'
+          s=p.read_text(); hdr=h.read_text()
+          def replace(s,a,b):
+              assert s.count(a)==1, ('anchor count',a,s.count(a)); return s.replace(a,b,1)
+          def entry(s,a,code): return replace(s,a,a+'\n'+code)
+          helper=r'''// GSNE Z04C diagnostic only. Times are scheduler observations, not measured pin timings.
+          void mn10200_device::gsne_diag(char kind, uint32_t a, uint32_t v, const attotime &deadline)
+          {
+              static std::FILE *file = []() -> std::FILE * {
+                  const char *path = std::getenv("GSNE_MN_TIMING");
+                  if (!path) return nullptr;
+                  std::FILE *f = std::fopen(path, "wb");
+                  if (!f) std::abort();
+                  std::fputs("seq,tag,kind,machine_sec,machine_atto,cpu_sec,cpu_atto,total_cycles,remaining_cycles,pc,psw,a,v,deadline_sec,deadline_atto,deadline_never\n", f);
+                  return f;
+              }();
+              if (!file) return;
+              const attotime t = machine().time();
+              const double seconds = t.as_double();
+              static const double begin = [](){ const char *p=std::getenv("GSNE_MN_WINDOW_BEGIN"); return p ? std::atof(p) : 34.32; }();
+              static const double end = [](){ const char *p=std::getenv("GSNE_MN_WINDOW_END"); return p ? std::atof(p) : 34.392; }();
+              if (!(seconds < 0.016 || (seconds >= begin && seconds <= end))) return;
+              const attotime cpu = local_time();
+              static unsigned long long seq = 0;
+              std::fprintf(file, "%llu,%s,%c,%lld,%lld,%lld,%lld,%llu,%d,%u,%u,%u,%u,%lld,%lld,%u\n",
+                  seq++, tag(), kind, static_cast<long long>(t.seconds()), static_cast<long long>(t.attoseconds()),
+                  static_cast<long long>(cpu.seconds()), static_cast<long long>(cpu.attoseconds()),
+                  static_cast<unsigned long long>(total_cycles()), m_cycles, unsigned(m_pc), unsigned(m_psw),
+                  unsigned(a), unsigned(v), static_cast<long long>(deadline.seconds()),
+                  static_cast<long long>(deadline.attoseconds()), unsigned(deadline.is_never()));
+          }
+          
+          '''
+          s=replace(s,'void mn10200_device::take_irq(int level, int group)\n{',helper+'void mn10200_device::take_irq(int level, int group)\n{\n\tgsne_diag(\'Q\', group, level, attotime::never);')
+          s=entry(s,'void mn10200_device::execute_set_input(int irqnum, int state)\n{',"\tgsne_diag('E', irqnum, state, attotime::never);")
+          s=entry(s,'int mn10200_device::timer_tick_simple(int tmr)\n{',"\tgsne_diag('C', tmr, m_simple_timer[tmr].cur, attotime::never);")
+          s=replace(s,'\t\tm_timer_timers[tmr]->adjust(period, tmr);','\t\tm_timer_timers[tmr]->adjust(period, tmr);\n\t\tgsne_diag(\'R\', tmr, unsigned((m_prescaler[p].base + 1) * (m_simple_timer[tmr].cur + 1)), m_timer_timers[tmr]->expire());')
+          s=replace(s,'\telse\n\t{\n\t\tm_timer_timers[tmr]->adjust(attotime::never, tmr);','\telse\n\t{\n\t\tm_timer_timers[tmr]->adjust(attotime::never, tmr);\n\t\tgsne_diag(\'D\', tmr, 0, m_timer_timers[tmr]->expire());')
+          s=entry(s,'\tint tmr = param;','\tgsne_diag(\'T\', tmr, m_simple_timer[tmr].cur, m_timer_timers[tmr]->expire());')
+          s=entry(s,'void mn10200_device::io_control_w(offs_t offset, uint8_t data)\n{',"\tif (offset >= 0x210 && offset <= 0x22b) gsne_diag('W', offset, data, attotime::never);\n\tif (offset >= 0x040 && offset <= 0x05f) gsne_diag('I', offset, data, attotime::never);")
+          s='#include <cstdio>\n#include <cstdlib>\n'+s
+          hdr=replace(hdr,'\tinline uint8_t read_mem8(uint32_t address)', '''\tvoid gsne_diag(char kind, uint32_t a, uint32_t v, const attotime &deadline);
+          \tstatic bool gsne_external(uint32_t address) {
+          \t\taddress &= 0xffffff;
+          \t\treturn (address >= 0x800000 && address <= 0x8007ff) ||
+          \t\t       (address >= 0xc00000 && address <= 0xc00001) ||
+          \t\t       (address >= 0xe00000 && address <= 0xe000ff);
+          \t}
+          \tinline uint8_t read_mem8(uint32_t address)''')
+          # Instrument the existing bus primitives without changing access width, mask or value.
+          for bits,typ,expr,addr,k in [(8,'uint8_t','m_program->read_byte(address)','address','b'),(16,'uint16_t','m_program->read_word(address & ~1)','address & ~1','w'),(24,'uint32_t','m_program->read_word(address & ~1) | m_program->read_byte((address & ~1) + 2) << 16','address & ~1','l')]:
+              a=f'inline {typ} read_mem{bits}(uint32_t address) {{ return {expr}; }}'
+              b=f'inline {typ} read_mem{bits}(uint32_t address) {{ const auto v = {expr}; if (gsne_external({addr})) gsne_diag(\'{k}\', {addr}, v, attotime::never); return v; }}'
+              hdr=replace(hdr,a,b)
+          for bits,typ,expr,addr,k in [(8,'uint8_t','m_program->write_byte(address, data);','address','B'),(16,'uint16_t','m_program->write_word(address & ~1, data);','address & ~1','H'),(24,'uint32_t','m_program->write_word(address & ~1, data); m_program->write_byte((address & ~1) + 2, data >> 16);','address & ~1','L')]:
+              a=f'inline void write_mem{bits}(uint32_t address, {typ} data) {{ {expr} }}'
+              b=f'inline void write_mem{bits}(uint32_t address, {typ} data) {{ if (gsne_external({addr})) gsne_diag(\'{k}\', {addr}, data, attotime::never); {expr} }}'
+              hdr=replace(hdr,a,b)
+          p.write_text(s); h.write_text(hdr)
+          print('MN10200 source identities and unique hooks verified')
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Build MAME
+        working-directory: mame
+        run: |
+          set -euo pipefail
+          make -j2 \
+            SUBTARGET=zsg2 \
+            SOURCES=src/mame/sony/zn.cpp,src/mame/sony/taitogn.cpp \
+            REGENIE=1 \
+            TARGETOS=linux \
+            PTR64=1 \
+            OSD=sdl \
+            OVERRIDE_CC=gcc-12 \
+            OVERRIDE_CXX=g++-12 \
+            NO_OPENGL=1 \
+            NO_USE_PORTAUDIO=1 \
+            NO_USE_PULSEAUDIO=1 \
+            NO_USE_PIPEWIRE=1 \
+            NO_USE_MIDI=1 \
+            USE_QTDEBUG=0 \
+            USE_PCAP=0 \
+            USE_TAPTUN=0 \
+            OPTIMIZE=2 \
+            SYMBOLS=0
+
+      - name: Verify and package
+        working-directory: mame
+        run: |
+          set -euo pipefail
+          OUT="../package/$ARTIFACT"
+          mkdir -p "$OUT/bin" "$OUT/info" "$OUT/source"
+
+          BIN=""
+          for candidate in ./zsg2 ./mamezsg2 ./mame_zsg2
+          do
+            if test -x "$candidate"; then
+              BIN="$candidate"
+              break
+            fi
+          done
+          if test -z "$BIN"; then
+            echo "MAME executable not found"
+            exit 1
+          fi
+
+          cp "$BIN" "$OUT/bin/mame-zsg2"
+          chmod +x "$OUT/bin/mame-zsg2"
+          "$BIN" -version > "$OUT/info/version.txt"
+          "$BIN" -listfull > "$OUT/info/listfull.txt"
+
+          for GAME in raystorm gdarius gdariusj gdarius2 raycris coh1000t coh3002t
+          do
+            awk -v game="$GAME" '
+              $1 == game { found=1; print }
+              END { if (!found) exit 1 }
+            ' "$OUT/info/listfull.txt"
+            "$BIN" -listxml "$GAME" > "$OUT/info/$GAME.xml"
+          done
+
+          git rev-parse HEAD > "$OUT/info/mame_commit.txt"
+          git diff > "$OUT/source/zsg2_analysis.patch"
+          git show HEAD:src/devices/sound/zsg2.cpp > "$OUT/source/zsg2_original.cpp"
+          cp src/devices/sound/zsg2.cpp "$OUT/source/zsg2_instrumented.cpp"
+          cp src/devices/sound/zsg2.h "$OUT/source/"
+          cp src/mame/sony/zn.cpp "$OUT/source/"
+          cp src/mame/sony/taitogn.cpp "$OUT/source/"
+
+          git ls-files '*taito_zm*' > "$OUT/info/zoom_source_files.txt"
+          while IFS= read -r f; do
+            if test -f "$f"; then
+              cp "$f" "$OUT/source/"
+            fi
+          done < "$OUT/info/zoom_source_files.txt"
+
+          mkdir -p "$OUT/source/tms57002" "$OUT/source/mn10200"
+          git show HEAD:src/devices/cpu/tms57002/tms57002.cpp > "$OUT/source/tms57002/tms57002_original.cpp"
+          cp -a src/devices/cpu/tms57002/. "$OUT/source/tms57002/"
+          cp -a src/devices/cpu/mn10200/. "$OUT/source/mn10200/"
+          find build -type f -iname '*57002*' -print > "$OUT/info/tms57002_build_files.txt"
+          mkdir -p "$OUT/source/generated"
+          while IFS= read -r f; do
+            case "$f" in *.h|*.hpp|*.hxx|*.inc|*.cpp) cp --parents "$f" "$OUT/source/generated/" ;; esac
+          done < "$OUT/info/tms57002_build_files.txt"
+          ldd "$OUT/bin/mame-zsg2" > "$OUT/info/ldd.txt"
+          file "$OUT/bin/mame-zsg2" > "$OUT/info/binary_type.txt"
+          gcc-12 --version > "$OUT/info/compiler.txt"
+          ldd --version > "$OUT/info/glibc.txt"
+          if test -d plugins; then cp -a plugins "$OUT/"; fi
+          if test -d hash; then cp -a hash "$OUT/"; fi
+          if test -f COPYING; then cp COPYING "$OUT/"; fi
+          cat "$OUT/info/version.txt"
+
+          cd "$OUT"
+          find . -type f ! -name SHA256SUMS.txt -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create ZIP
+        run: |
+          set -euo pipefail
+          cd package
+          zip -q -r "../$ARTIFACT.zip" "$ARTIFACT"
+          cd ..
+          unzip -t "$ARTIFACT.zip"
+          sha256sum "$ARTIFACT.zip" > "$ARTIFACT.zip.sha256"
+          ls -lh "$ARTIFACT.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsne-fx1b-z04c-timing-reference-linux-x86_64
+          path: |
+            gsne-fx1b-z04c-timing-reference-linux-x86_64.zip
+            gsne-fx1b-z04c-timing-reference-linux-x86_64.zip.sha256
+          compression-level: 0
+          retention-days: 30
